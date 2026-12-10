@@ -1,0 +1,100 @@
+name: discord-update
+
+# 릴리스가 나오면 디스코드 업데이트 채널에 알려요. 시크릿 DISCORD_WEBHOOK_URL 이 필요해요.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "알릴 릴리스 태그 (예: v0.1.8)"
+        required: true
+        type: string
+      dryRun:
+        description: "켜져 있으면 보낼 내용만 로그에 출력하고 디스코드에는 보내지 않아요"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# 같은 알림이 두 번 나가지 않게 한 번에 하나만 돌린다.
+concurrency:
+  group: discord-update
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROJECT_NAME: 캠모아
+      ROLE_ID: "1578472956001263803"
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dryRun && 'true') || 'false' }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+    steps:
+      - name: 태그 확인
+        run: |
+          # 태그는 셸에 끼우지 않고 값만 검사한다.
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "태그 형식이 이상해요"
+            exit 1
+          fi
+
+      - name: 릴리스 정보 받기
+        run: |
+          gh api "repos/$REPO/releases/tags/$TAG" > "$RUNNER_TEMP/release-raw.json"
+
+      - name: 디스코드 메시지 만들기
+        run: |
+          node <<'JS'
+          const fs = require("fs");
+          const t = process.env.RUNNER_TEMP;
+          const raw = JSON.parse(fs.readFileSync(`${t}/release-raw.json`, "utf8"));
+          if (raw.draft) throw new Error("초안 릴리스는 알리지 않아요");
+
+          const role = process.env.ROLE_ID;
+          const len = (s) => Array.from(s).length;
+          const cut = (s, n) => Array.from(s).slice(0, n).join("");
+
+          const version = raw.tag_name + (raw.prerelease ? " 프리릴리스" : "");
+          const head = `🆕 **${process.env.PROJECT_NAME} ${version} 업데이트**\n<@&${role}>\n\n`;
+          let notes = String(raw.body ?? "").replace(/\r\n/g, "\n").trim();
+          if (!notes) notes = "새 버전이 나왔어요. 자세한 내용은 릴리스 페이지에서 확인해 주세요.";
+
+          let content = head + notes;
+          // 디스코드 한 메시지는 2000자까지라, 넘으면 자르고 릴리스 링크를 붙인다.
+          if (len(content) > 2000) {
+            const tail = `\n\n…전체 릴리스 노트: ${raw.html_url}`;
+            content = cut(content, 2000 - len(tail)) + tail;
+          }
+
+          console.log(`--- 보낼 내용 (${len(content)}자) ---`);
+          console.log(content);
+          fs.writeFileSync(`${t}/payload.json`, JSON.stringify({
+            username: "타키봇",
+            content,
+            allowed_mentions: { parse: [], roles: [role] },
+          }));
+          JS
+
+      - name: 디스코드로 보내기
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dryRun: 디스코드에는 보내지 않았어요."
+            exit 0
+          fi
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "DISCORD_WEBHOOK_URL 시크릿이 없어요"
+            exit 1
+          fi
+          # 웹후크 주소는 로그에 찍히지 않게 -o /dev/null 로 응답만 버린다.
+          curl -fsS -o /dev/null -X POST \
+            -H "Content-Type: application/json" \
+            --data-binary "@$RUNNER_TEMP/payload.json" \
+            "$DISCORD_WEBHOOK_URL"
+          echo "디스코드 업데이트 채널에 보냈어요."
